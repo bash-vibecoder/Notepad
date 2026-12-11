@@ -1,17 +1,18 @@
 # AnoteP platform features
 
 Android and Windows use the shared editor UI under `app/src/main/assets/`.
-Linux uses a native GTK host to avoid embedding a browser runtime. Its small
-host has a deliberately narrower feature set.
+Linux uses a native GTK host and bundles GtkSourceView so the package does not
+need WebKit or another syntax-editing package. Linux does not yet share the
+Android/Windows CodeMirror frontend.
 
 | Feature | Android | Windows | Linux |
 | --- | --- | --- | --- |
-| Shared UI with 121 bundled CodeMirror modes | Yes | Yes | No |
+| Shared UI with 121 bundled CodeMirror modes | Yes | Yes | No; native editing modes bundled |
 | Tabs, scratch documents and recovery | Yes | Yes | Yes |
-| Menus, toolbar, coding keys and shortcuts | Yes | Yes | Basic native menus and toolbar |
-| Undo/redo, folding, bracket matching and completion | Yes | Yes | No |
-| Find/replace, regex and local folder search | Yes | Yes | Not yet available |
-| Split views and local macros | Yes | Yes | Not yet available |
+| Menus, toolbar, coding keys and shortcuts | Yes | Yes | Native menus, wrapping icon toolbar and keyboard shortcuts |
+| Undo/redo, folding, bracket matching and completion | Yes | Yes | Yes |
+| Find/replace, regex and local folder search | Yes | Yes | Yes |
+| Split views and local macros | Yes | Yes | Yes |
 | Light/dark theme and word wrap | Yes | Yes | Yes |
 | BOM encodings and CR/LF line-ending preservation | Yes | Yes | Yes |
 | Native local file dialogs and clipboard | Android document provider | Yes | Yes |
@@ -35,10 +36,12 @@ as a Linux application because the host UI is Windows-specific.
 ## Limits
 
 The Linux GTK host is an independent native implementation, not a port of the
-Android/Windows JavaScript interface or the old Notepad++ UI. It currently
-provides local text editing, tabs, open/save, clipboard, encoding and line-ending
-handling, external-change checks, command-line file opening and recovery. The
-Linux package has no network client or browser component.
+Android/Windows JavaScript interface or the old Notepad++ UI. It provides
+GtkSourceView text editing, tabs, open/save and folder search, undo/redo, native
+syntax highlighting, completion, folding, bookmarks, regex find/replace, local
+macros, split views, encoding and line-ending handling, external-change checks,
+command-line file opening and recovery. The Linux package has no network client
+or browser component.
 
 `VERSION` remains the release version used by the existing Windows and Android
 packages. Rebuilding Android with a different version is not part of the Linux

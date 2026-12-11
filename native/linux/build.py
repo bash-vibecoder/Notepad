@@ -14,7 +14,7 @@ ROOT = HERE.parents[1]
 VERSION = (ROOT / 'VERSION').read_text().strip()
 OUTPUT = ROOT / 'release'
 EPOCH = int(os.environ.get('SOURCE_DATE_EPOCH', '1795737600'))  # 2026-11-27 UTC
-LIMIT = 1024 * 1024
+LIMIT = 20 * 1024 * 1024
 
 
 def write(path, text, executable=False):
@@ -25,10 +25,12 @@ def write(path, text, executable=False):
 
 def payload(target):
     target.mkdir(parents=True, exist_ok=True)
-    for name in ('main.py', 'core.py', 'version.py'):
+    for name in ('main.py', 'core.py', 'version.py', 'gui.py', 'editor_tools.py'):
         shutil.copyfile(HERE / name, target / name)
+    shutil.copytree(HERE / 'vendor', target / 'vendor', ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
     (target / 'assets').mkdir(exist_ok=True)
     shutil.copyfile(ROOT / 'app/src/main/assets/icon.svg', target / 'assets/icon.svg')
+    shutil.copytree(HERE / 'assets/toolbar', target / 'assets/toolbar')
     shutil.copyfile(ROOT / 'LICENSE', target / 'LICENSE')
     shutil.copyfile(HERE / 'README.md', target / 'README.md')
     for path in target.rglob('*'):
@@ -101,7 +103,7 @@ Description: Small offline text and source-code editor
         files = [deb, portable_archive]
         for file in files:
             if file.stat().st_size >= LIMIT:
-                raise SystemExit('Small-package size limit (1 MiB) exceeded: ' + str(file))
+                raise SystemExit('Linux package size limit (20 MiB) exceeded: ' + str(file))
             print(f'{file.name}: {file.stat().st_size:,} bytes')
         checksums = OUTPUT / 'SHA256SUMS-linux.txt'
         checksums.write_text(''.join(hashlib.sha256(p.read_bytes()).hexdigest() + '  ' + p.name + '\n' for p in files))

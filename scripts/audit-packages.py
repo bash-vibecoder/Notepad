@@ -61,7 +61,7 @@ def tar_files(data):
 
 def audit(file):
     assert VERSION in file.name, 'Package filename must contain VERSION: ' + file.name
-    maximum = 5 * 1024 * 1024 if '-win-' in file.name else 1024 * 1024
+    maximum = (20 if '-linux' in file.name else 5 if '-win-' in file.name else 1) * 1024 * 1024
     assert file.stat().st_size < maximum, 'Size budget exceeded: ' + file.name
     if file.suffix == '.exe':
         assert file.read_bytes()[:2] == b'MZ'
@@ -106,9 +106,18 @@ def audit(file):
     version_source = files[prefix + 'version.py'].decode()
     assignment = next(node for node in ast.parse(version_source).body if isinstance(node, ast.Assign))
     assert ast.literal_eval(assignment.value) == VERSION
-    for name in ('main.py', 'core.py', 'version.py'):
+    for name in ('main.py', 'core.py', 'version.py', 'gui.py', 'editor_tools.py'):
         assert files[prefix + name] == (ROOT / 'native/linux' / name).read_bytes(), 'Linux host differs: ' + name
-    return f'native Linux host, no package dependencies; internal version {VERSION}'
+    for directory in ('vendor', 'assets/toolbar'):
+        for path in (ROOT / 'native/linux' / directory).rglob('*'):
+            if path.is_file():
+                name = path.relative_to(ROOT / 'native/linux').as_posix()
+                assert files[prefix + name] == path.read_bytes(), 'Linux editing library/asset differs: ' + name
+    for arch, machine in [('amd64', 62), ('arm64', 183)]:
+        for name in ('libxml2.so.2', 'libgtksourceview-4.so.0'):
+            data = files[prefix + 'vendor/' + arch + '/' + name]
+            assert data[:4] == b'\x7fELF' and int.from_bytes(data[18:20], 'little') == machine, 'Incorrect bundled architecture'
+    return f'native GtkSourceView editor and bundled icons, no install-time dependencies; version {VERSION}'
 
 
 def main():

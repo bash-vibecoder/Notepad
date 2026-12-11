@@ -1,9 +1,8 @@
 # AnoteP
 
 An offline text and source-code editor for **Android, Windows and Linux**.
-Android and Windows share the same editor UI. Linux uses a smaller native GTK
-editor with local tabs, file operations and recovery. The release version is
-**1.4.0**.
+Android and Windows share the same editor UI. Linux uses a native GTK editor
+with a bundled GtkSourceView editing engine. The release version is **1.4.0**.
 
 [Download the current release — all platforms](https://github.com/bash-vibecoder/Notepad/releases/latest).
 Windows x86/x64 installers and portable ZIPs, a universal Android APK including
@@ -52,14 +51,16 @@ The Android manifest declares **no permissions**. Its cloud backup is disabled.
 The native Linux host has no browser view and performs only local file I/O.
 
 Package download budgets are enforced: **less than 5 MiB** for each Windows
-installer/portable ZIP and **less than 1 MiB** for the APK and each Linux package.
+installer/portable ZIP, **less than 1 MiB** for the APK and **less than 20 MiB**
+for each Linux package.
 No Electron, Chromium, Edge or WebKit engine is bundled.
 
 **System runtimes are separate from those sizes:** Android uses its system
 WebView and Windows requires Microsoft Edge WebView2 Runtime. Linux uses a
-native GTK host, not WebKitGTK. Its Debian control file has no `Depends` field,
-so `dpkg -i` does not download packages. The Linux host still needs GTK and
-PyGObject from the desktop environment to run.
+native GTK host with bundled GtkSourceView, language definitions and icons. Its
+Debian control file has no `Depends` field, so `dpkg -i` does not download
+packages. GTK and PyGObject are supplied by the Linux desktop; WebKitGTK is not
+used.
 
 ## Local files, encodings and recovery
 
