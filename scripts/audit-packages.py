@@ -94,14 +94,21 @@ def audit(file):
         assert prefix + 'anotep' in files
     else:
         raise AssertionError('Unsupported package: ' + str(file))
-    count = shared(files.__getitem__, prefix + 'assets/')
-    assert files[prefix + 'bridge.js'] == (ROOT / 'desktop/bridge.js').read_bytes()
+    assert files[prefix + 'assets/icon.svg'] == (ASSETS / 'icon.svg').read_bytes()
+    if file.suffix == '.deb':
+        control = ar(file.read_bytes())
+        control_data = tar_files(next(value for name, value in control.items() if name.startswith('control.tar')))['control'].decode()
+        assert not re.search(r'^Depends:', control_data, re.M), 'Linux .deb must not request dependencies'
+        assert 'webkit' not in control_data.lower(), 'Linux .deb must not mention WebKit'
+    assert not any(name.startswith(prefix + 'assets/vendor/') or name.endswith('/bridge.js') for name in files)
+    host_source = files[prefix + 'main.py']
+    assert b"require_version('WebKit2'" not in host_source and b'WebKit2.' not in host_source
     version_source = files[prefix + 'version.py'].decode()
     assignment = next(node for node in ast.parse(version_source).body if isinstance(node, ast.Assign))
     assert ast.literal_eval(assignment.value) == VERSION
     for name in ('main.py', 'core.py', 'version.py'):
         assert files[prefix + name] == (ROOT / 'native/linux' / name).read_bytes(), 'Linux host differs: ' + name
-    return f'{count} identical editor assets; internal version {VERSION}'
+    return f'native Linux host, no package dependencies; internal version {VERSION}'
 
 
 def main():
@@ -111,7 +118,6 @@ def main():
     args = parser.parse_args()
     if args.installed:
         count = shared(lambda name: (args.installed / name).read_bytes(), 'assets/')
-        assert (args.installed / 'bridge.js').read_bytes() == (ROOT / 'desktop/bridge.js').read_bytes()
         windows_source(lambda name: (args.installed / name).read_bytes())
         print(f'Installed Windows payload: {count} identical editor assets verified.')
     for file in args.packages:

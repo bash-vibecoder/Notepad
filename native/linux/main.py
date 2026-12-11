@@ -1,281 +1,459 @@
 #!/usr/bin/python3
-"""Small GTK/WebKitGTK host for AnoteP's bundled, offline editor."""
+"""Small native GTK host for AnoteP's offline Linux editor.
+
+The Linux build deliberately uses Gtk.TextView instead of an embedded browser.
+That keeps the application local and removes the WebKitGTK runtime entirely.
+The editor keeps document data in the process, uses core.py for file fidelity,
+and writes the same recovery JSON shape as the other AnoteP hosts.
+"""
 import argparse
 import json
 import os
 from pathlib import Path
 import signal
 import sys
-import tempfile
+import time
 
 import core
 
 from version import VERSION
+
 HERE = Path(__file__).resolve().parent
-DEPENDENCIES = 'sudo apt install python3 python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1'
 
 
 def load_gui():
-    global Gdk, Gio, GLib, Gtk, WebKit2
+    """Load only the GTK bindings used by the native editor."""
+    global GLib, Gtk
     try:
         import gi
         gi.require_version('Gtk', '3.0')
-        gi.require_version('Gdk', '3.0')
-        gi.require_version('WebKit2', '4.1')
-        from gi.repository import Gdk, Gio, GLib, Gtk, WebKit2
+        from gi.repository import GLib, Gtk
     except (ImportError, ValueError) as error:
-        raise SystemExit('AnoteP needs the system GTK/WebKitGTK runtime.\n' + DEPENDENCIES + '\n' + str(error)) from None
-    if (WebKit2.get_major_version(), WebKit2.get_minor_version()) < (2, 40):
-        raise SystemExit('AnoteP needs WebKitGTK 2.40 or newer. Update your distribution packages.')
+        raise SystemExit('AnoteP needs GTK 3 and PyGObject to start. ' + str(error)) from None
+
+
+def _text(buffer):
+    return buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), True)
+
+
+class Document:
+    def __init__(self, editor, data=None):
+        data = data or {}
+        self.editor = editor
+        self.id = data.get('id') or 'doc-' + str(time.time_ns())
+        self.name = str(data.get('name') or 'new 1')
+        self.uri = str(data.get('uri') or '')
+        self.encoding = data.get('encoding') or 'UTF-8'
+        self.eol = data.get('eol') or 'CRLF'
+        self.fingerprint = data.get('fingerprint') or ''
+        self.initial_dirty = bool(data.get('dirty'))
+        self.buffer = Gtk.TextBuffer()
+        self.buffer.set_text(core.normalize(str(data.get('text') or '')))
+        self.buffer.set_modified(self.initial_dirty)
+        self.buffer.connect('modified-changed', self.changed)
+        self.buffer.connect('changed', self.changed)
+        self.view = Gtk.TextView(buffer=self.buffer)
+        self.view.set_monospace(True)
+        self.view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR if editor.settings.get('wrap') else Gtk.WrapMode.NONE)
+        self.view.set_left_margin(8)
+        self.view.set_right_margin(8)
+        self.view.set_top_margin(6)
+        self.view.set_bottom_margin(20)
+        self.view.set_accepts_tab(True)
+        self.view.connect('move-cursor', self.cursor_changed)
+        self.view.connect('button-release-event', self.cursor_changed)
+        self.view.connect('key-release-event', self.cursor_changed)
+        self.scroller = Gtk.ScrolledWindow()
+        self.scroller.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        self.scroller.add(self.view)
+
+    def changed(self, *_):
+        if self.editor.loading:
+            return
+        self.editor.render_tabs()
+        self.editor.update_status()
+        self.editor.schedule_recovery()
+
+    def cursor_changed(self, *_):
+        self.editor.update_status()
+        return False
+
+    def dirty(self):
+        return self.initial_dirty or self.buffer.get_modified()
+
+    def text(self):
+        return _text(self.buffer)
+
+    def mark_clean(self):
+        self.initial_dirty = False
+        self.buffer.set_modified(False)
 
 
 class Editor:
     def __init__(self, assets, profile, paths=()):
         self.assets = Path(assets).resolve()
-        self.editor_uri = (self.assets / 'index.html').as_uri()
         self.profile = Path(profile).resolve()
         self.workspace = self.profile / 'workspace.json'
         self.paths = list(paths)
-        self.selected_folder = ''
-        self.ready = self.closing = False
-        self.error = None
+        self.documents = []
+        self.active = None
+        self.loading = True
+        self.closing = False
+        self.recovery_source = None
+        self.settings = {'dark': False, 'fontSize': 14, 'tabSize': 4,
+                         'indentWithTabs': True, 'wrap': False,
+                         'lineNumbers': True, 'folderUri': '', 'folderName': ''}
         self.window = Gtk.Window(title='AnoteP')
-        self.window.set_default_size(1200, 820)
-        self.window.set_size_request(640, 480)
+        self.window.set_default_size(1100, 760)
+        self.window.set_size_request(640, 420)
         self.window.set_wmclass('anotep', 'AnoteP')
-        self.window.set_icon_from_file(str(self.assets / 'icon.svg'))
-        self.window.connect('delete-event', lambda *_: self.close())
-        self.window.connect('destroy', lambda *_: Gtk.main_quit() if Gtk.main_level() else None)
-        self.manager = WebKit2.UserContentManager.new()
-        self.manager.connect('script-message-received::anotep', self.on_message)
-        self.manager.register_script_message_handler('anotep')
-        self.manager.add_script(WebKit2.UserScript.new(
-            (HERE / 'bridge.js').read_text(), WebKit2.UserContentInjectedFrames.TOP_FRAME,
-            WebKit2.UserScriptInjectionTime.START, None, None))
-        self.context = WebKit2.WebContext.new_ephemeral()
-        self.context.set_cache_model(WebKit2.CacheModel.DOCUMENT_VIEWER)
-        self.context.connect('download-started', lambda _, download: download.cancel())
-        self.web = WebKit2.WebView(web_context=self.context, user_content_manager=self.manager)
-        settings = self.web.get_settings()
-        settings.set_enable_developer_extras(False)
-        settings.set_enable_html5_database(False)
-        settings.set_enable_html5_local_storage(False)
-        settings.set_enable_page_cache(False)
-        settings.set_allow_file_access_from_file_urls(True)
-        settings.set_allow_universal_access_from_file_urls(False)
-        settings.set_enable_media_stream(False)
-        self.web.connect('decide-policy', self.decide_policy)
-        self.web.connect('permission-request', lambda _, request: (request.deny(), True)[1])
-        self.web.connect('create', lambda *_: None)
-        self.web.connect('context-menu', lambda *_: True)
-        self.web.connect('close', lambda *_: self.close())
-        self.web.connect('web-process-terminated', self.process_terminated)
-        self.window.add(self.web)
-        # Compile the deny rule before loading any editor content. It also
-        # blocks resource loads if a future HTML edit accidentally weakens CSP.
-        self.filter_directory = tempfile.TemporaryDirectory(prefix='anotep-filter-')
-        self.filter_store = WebKit2.UserContentFilterStore.new(self.filter_directory.name)
-        rules = json.dumps([{'trigger': {'url-filter': '^[a-zA-Z][a-zA-Z0-9+.-]*://'},
-                             'action': {'type': 'block'}},
-                            {'trigger': {'url-filter': '^file://'},
-                             'action': {'type': 'ignore-previous-rules'}}])
-        self.filter_store.save('offline', GLib.Bytes.new(rules.encode()), None, self.filter_ready, None)
-
-    def filter_ready(self, store, result, _):
-        try:
-            self.content_filter = store.save_finish(result)
-            self.manager.add_filter(self.content_filter)
-            self.web.load_uri(self.editor_uri)
-            self.window.show_all()
-        except GLib.Error as error:
-            self.fatal('Could not enable offline request blocking: ' + str(error))
-
-    def decide_policy(self, _, decision, kind):
-        if kind in (WebKit2.PolicyDecisionType.NAVIGATION_ACTION, WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION):
-            if kind == WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION or decision.get_request().get_uri() != self.editor_uri:
-                decision.ignore()
-                return True
-        return False
-
-    def evaluate(self, source, callback=None):
-        def finished(web, result, _):
+        icon = self.assets / 'icon.svg'
+        if icon.is_file():
             try:
-                value = web.evaluate_javascript_finish(result)
-                if callback:
-                    callback(value, None)
-            except GLib.Error as error:
-                if callback:
-                    callback(None, error)
-                else:
-                    print('AnoteP JavaScript: ' + str(error), file=sys.stderr)
-        self.web.evaluate_javascript(source, -1, None, None, None, finished, None)
-
-    def emit(self, kind, payload=None, request_id=''):
-        event = dict(type=kind, payload={} if payload is None else payload, requestId=request_id)
-        self.evaluate('window.__anotepReceive(' + json.dumps(event, ensure_ascii=True) + '); undefined;')
-
-    def remember(self, raw):
-        core.save_workspace(self.workspace, raw)
-        # An older queued snapshot must not revoke the active picker selection.
-
-    def bootstrap(self):
-        state = {}
-        try:
-            state = core.parse_workspace(core.read_file(self.workspace, core.MAX_SESSION_BYTES).decode('utf-8'))
-            self.selected_folder = state.get('settings', {}).get('folderUri', '')
-        except FileNotFoundError:
-            pass
-        except (OSError, ValueError, UnicodeError):
-            self.emit('error', {'message': 'The recovery snapshot could not be loaded. Original files have not been changed.'})
-        self.ready = True
-        self.emit('bootstrap', state)
+                self.window.set_icon_from_file(str(icon))
+            except Exception:
+                pass
+        self.window.connect('delete-event', self.close)
+        self.build_ui()
+        self.restore()
+        self.loading = False
         for path in self.paths[:30]:
             try:
                 self.open_document(Path(path).absolute().as_uri())
             except (OSError, ValueError) as error:
-                self.emit('error', {'message': str(error)})
-        self.paths.clear()
+                self.show_error(str(error))
 
-    def choose(self, kind, name=''):
-        action = {'open': Gtk.FileChooserAction.OPEN, 'save': Gtk.FileChooserAction.SAVE,
-                  'folder': Gtk.FileChooserAction.SELECT_FOLDER}[kind]
-        dialog = Gtk.FileChooserNative.new(
-            {'open': 'Open local documents', 'save': 'Save document', 'folder': 'Choose local workspace folder'}[kind],
-            self.window, action, '_Save' if kind == 'save' else '_Open', '_Cancel')
-        dialog.set_local_only(True)
-        if kind == 'open':
-            dialog.set_select_multiple(True)
-        if kind == 'save':
-            dialog.set_do_overwrite_confirmation(True)
-            dialog.set_current_name(name)
+    def build_ui(self):
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.window.add(root)
+        title = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        title.set_margin_start(10); title.set_margin_end(10); title.set_margin_top(6); title.set_margin_bottom(6)
+        brand = Gtk.Label()
+        brand.set_markup('<b>AnoteP</b>')
+        title.pack_start(brand, False, False, 0)
+        self.title_label = Gtk.Label(label='Offline text editor')
+        self.title_label.set_xalign(0)
+        title.pack_start(self.title_label, True, True, 0)
+        offline = Gtk.Label(label='● Offline')
+        offline.get_style_context().add_class('dim-label')
+        title.pack_end(offline, False, False, 0)
+        root.pack_start(title, False, False, 0)
+        root.pack_start(self.menu(), False, False, 0)
+        toolbar = Gtk.Toolbar()
+        toolbar.set_icon_size(Gtk.IconSize.SMALL_TOOLBAR)
+        for label, icon, callback in (('New', 'document-new', self.new_document),
+                                       ('Open', 'document-open', self.open_picker),
+                                       ('Save', 'document-save', lambda *_: self.save_current()),
+                                       ('Save As', 'document-save-as', lambda *_: self.save_current(True))):
+            button = Gtk.ToolButton.new_from_stock(icon)
+            button.set_label(label)
+            button.set_tooltip_text(label)
+            button.connect('clicked', callback)
+            toolbar.insert(button, -1)
+        root.pack_start(toolbar, False, False, 0)
+        self.notebook = Gtk.Notebook()
+        self.notebook.set_scrollable(True)
+        self.notebook.set_tab_pos(Gtk.PositionType.TOP)
+        self.notebook.connect('switch-page', self.switched)
+        root.pack_start(self.notebook, True, True, 0)
+        self.status = Gtk.Label()
+        self.status.set_xalign(0)
+        self.status.set_margin_start(8); self.status.set_margin_end(8); self.status.set_margin_top(4); self.status.set_margin_bottom(4)
+        root.pack_start(self.status, False, False, 0)
+        self.install_accelerators()
+
+    def menu(self):
+        bar = Gtk.MenuBar()
+        file_menu = Gtk.Menu(); file_item = Gtk.MenuItem(label='File'); file_item.set_submenu(file_menu)
+        self.menu_action(file_menu, 'New', self.new_document, '<Ctrl>N')
+        self.menu_action(file_menu, 'Open…', self.open_picker, '<Ctrl>O')
+        self.menu_action(file_menu, 'Save', lambda *_: self.save_current(), '<Ctrl>S')
+        self.menu_action(file_menu, 'Save As…', lambda *_: self.save_current(True), '<Ctrl><Shift>S')
+        self.menu_action(file_menu, 'Close', self.close_current, '<Ctrl>W')
+        file_menu.append(Gtk.SeparatorMenuItem())
+        self.menu_action(file_menu, 'Quit', lambda *_: self.close(), '<Ctrl>Q')
+        bar.append(file_item)
+        edit_menu = Gtk.Menu(); edit_item = Gtk.MenuItem(label='Edit'); edit_item.set_submenu(edit_menu)
+        self.menu_action(edit_menu, 'Cut', lambda *_: self.active and self.active.view.emit('cut-clipboard'), '<Ctrl>X')
+        self.menu_action(edit_menu, 'Copy', lambda *_: self.active and self.active.view.emit('copy-clipboard'), '<Ctrl>C')
+        self.menu_action(edit_menu, 'Paste', lambda *_: self.active and self.active.view.emit('paste-clipboard'), '<Ctrl>V')
+        self.menu_action(edit_menu, 'Select All', lambda *_: self.select_all(), '<Ctrl>A')
+        bar.append(edit_item)
+        view_menu = Gtk.Menu(); view_item = Gtk.MenuItem(label='View'); view_item.set_submenu(view_menu)
+        self.menu_action(view_menu, 'Word wrap', self.toggle_wrap)
+        self.menu_action(view_menu, 'Dark theme', self.toggle_dark)
+        bar.append(view_item)
+        help_menu = Gtk.Menu(); help_item = Gtk.MenuItem(label='Help'); help_item.set_submenu(help_menu)
+        self.menu_action(help_menu, 'About AnoteP', self.about)
+        bar.append(help_item)
+        return bar
+
+    def menu_action(self, menu, label, callback, accelerator=None):
+        item = Gtk.MenuItem(label=label)
+        item.connect('activate', callback)
+        menu.append(item)
+        if accelerator:
+            item._accelerator = accelerator
+        return item
+
+    def install_accelerators(self):
+        group = Gtk.AccelGroup()
+        self.window.add_accel_group(group)
+        for child in self.window.get_children():
+            self._add_accelerators(child, group)
+
+    def _add_accelerators(self, widget, group):
+        if isinstance(widget, Gtk.MenuBar):
+            for top in widget.get_children():
+                submenu = top.get_submenu()
+                if submenu:
+                    for item in submenu.get_children():
+                        accel = getattr(item, '_accelerator', None)
+                        if accel:
+                            key, mods = Gtk.accelerator_parse(accel)
+                            item.add_accelerator('activate', group, key, mods, Gtk.AccelFlags.VISIBLE)
+        for child in widget.get_children() if hasattr(widget, 'get_children') else ():
+            self._add_accelerators(child, group)
+
+    def restore(self):
+        state = {}
         try:
-            return dialog.get_filenames() if dialog.run() == Gtk.ResponseType.ACCEPT else []
+            state = core.parse_workspace(core.read_file(self.workspace, core.MAX_SESSION_BYTES).decode('utf-8'))
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, UnicodeError):
+            self.show_error('The recovery snapshot could not be loaded. Original files were not changed.')
+        self.settings.update(state.get('settings', {}) if isinstance(state, dict) else {})
+        docs = state.get('documents', []) if isinstance(state, dict) else []
+        for data in docs[:30] if isinstance(docs, list) else []:
+            if isinstance(data, dict) and isinstance(data.get('text', ''), str):
+                self.add_document(data, False)
+        if not self.documents:
+            self.new_document()
+        target = state.get('activeId') if isinstance(state, dict) else None
+        if target:
+            for index, document in enumerate(self.documents):
+                if document.id == target:
+                    self.notebook.set_current_page(index)
+                    break
+        self.render_tabs(); self.update_status()
+
+    def add_document(self, data=None, activate=True):
+        if len(self.documents) >= 30:
+            self.show_error('The workspace is limited to 30 tabs.')
+            return None
+        document = Document(self, data)
+        self.documents.append(document)
+        label = Gtk.Label()
+        self.notebook.append_page(document.scroller, label)
+        self.notebook.set_tab_reorderable(document.scroller, False)
+        self.notebook.set_tab_detachable(document.scroller, False)
+        if activate:
+            self.notebook.set_current_page(len(self.documents) - 1)
+        self.render_tabs()
+        return document
+
+    def new_document(self, *_):
+        names = {d.name for d in self.documents}
+        n = 1
+        while 'new ' + str(n) in names:
+            n += 1
+        return self.add_document({'name': 'new ' + str(n), 'eol': 'CRLF'})
+
+    def switched(self, _notebook, _page, page_num):
+        if 0 <= page_num < len(self.documents):
+            self.active = self.documents[page_num]
+            self.update_status(); self.render_tabs()
+
+    def render_tabs(self):
+        for index, document in enumerate(self.documents):
+            page = self.notebook.get_nth_page(index)
+            label = Gtk.Label(label=('● ' if document.dirty() else '') + document.name)
+            label.set_tooltip_text(document.name)
+            self.notebook.set_tab_label(page, label)
+        if self.active:
+            self.title_label.set_text(self.active.name + (' *' if self.active.dirty() else ''))
+
+    def current(self):
+        return self.active
+
+    def update_status(self):
+        document = self.current()
+        if not document:
+            return
+        mark = document.buffer.get_insert()
+        iterator = document.buffer.get_iter_at_mark(mark)
+        line = iterator.get_line() + 1
+        column = iterator.get_line_offset() + 1
+        self.status.set_text('Ln %d  Col %d    Length: %d    %s    %s' %
+                             (line, column, len(document.text()), document.encoding, document.eol))
+
+    def open_picker(self, *_):
+        dialog = Gtk.FileChooserNative.new('Open local documents', self.window,
+                                            Gtk.FileChooserAction.OPEN, '_Open', '_Cancel')
+        dialog.set_select_multiple(True)
+        try:
+            if dialog.run() == Gtk.ResponseType.ACCEPT:
+                for path in dialog.get_filenames()[:30]:
+                    try:
+                        self.open_document(Path(path).absolute().as_uri())
+                    except (OSError, ValueError) as error:
+                        self.show_error(str(error))
         finally:
             dialog.destroy()
 
     def open_document(self, uri, encoding='', line=0):
-        self.emit('opened', core.opened_document(uri, encoding, line))
+        payload = core.opened_document(uri, encoding, line)
+        existing = next((d for d in self.documents if d.uri == payload['uri']), None)
+        if existing and not encoding:
+            self.notebook.set_current_page(self.documents.index(existing)); return existing
+        if existing:
+            existing.buffer.set_text(payload['text']); existing.encoding = payload['encoding']; existing.eol = payload['eol']
+            existing.fingerprint = payload['fingerprint']; existing.mark_clean()
+            self.notebook.set_current_page(self.documents.index(existing)); return existing
+        if len(self.documents) == 1 and not self.documents[0].uri and not self.documents[0].text() and not self.documents[0].dirty():
+            empty = self.documents.pop(0)
+            self.notebook.remove_page(0)
+        return self.add_document(payload)
 
-    def save_document(self, payload, request_id):
-        data = core.encode(payload['text'], payload['encoding'], payload['eol'])
-        picked = payload.get('saveAs') or not payload.get('uri')
-        if picked:
-            name = payload.get('name', 'document.txt')
-            if name.startswith('new ') and name[4:].isdigit():
-                name = 'document.txt'
-            paths = self.choose('save', Path(name).name)
-            if not paths:
-                self.emit('cancelled', request_id=request_id)
-                return
-            target = Path(paths[0]).absolute()
-        else:
-            target = core.local_path(payload['uri'])
-        if not picked and not payload.get('force') and payload.get('fingerprint'):
-            try:
-                actual = core.fingerprint(core.read_file(target))
-            except FileNotFoundError:
-                actual = None
-            if actual != payload['fingerprint']:
-                self.emit('conflict', {'name': target.name}, request_id)
-                return
-        with target.open('wb') as output:
-            output.write(data)
-            output.flush()
-            os.fsync(output.fileno())
-        self.emit('saved', dict(id=payload['id'], uri=target.as_uri(), name=target.name,
-                                fingerprint=core.fingerprint(data)), request_id)
-
-    def on_message(self, _, result):
-        if self.web.get_uri() != self.editor_uri:
-            return
-        request_id = ''
+    def choose_save_path(self, name):
+        dialog = Gtk.FileChooserNative.new('Save document', self.window,
+                                            Gtk.FileChooserAction.SAVE, '_Save', '_Cancel')
+        dialog.set_do_overwrite_confirmation(True)
+        dialog.set_current_name(name or 'document.txt')
         try:
-            raw = result.get_js_value().to_string()
-            if len(raw.encode('utf-8')) > core.MAX_SESSION_BYTES:
-                raise ValueError('The editor request is too large.')
-            command = json.loads(raw)
-            kind, payload = command['type'], command.get('payload', {})
-            request_id = command.get('requestId', '')
-            if kind == 'ready':
-                self.bootstrap()
-            elif kind == 'persist':
-                self.remember(json.dumps(payload, ensure_ascii=False))
-            elif kind == 'open':
-                for path in self.choose('open')[:30]:
-                    try:
-                        self.open_document(Path(path).absolute().as_uri())
-                    except (OSError, ValueError) as error:
-                        self.emit('error', {'message': str(error)})
-            elif kind == 'openUri':
-                self.open_document(payload['uri'], payload.get('encoding', ''), payload.get('line', 0))
-            elif kind == 'save':
-                self.save_document(payload, request_id)
-            elif kind == 'chooseFolder':
-                paths = self.choose('folder')
-                if paths:
-                    path = Path(paths[0]).absolute()
-                    self.selected_folder = path.as_uri()
-                    self.emit('folderChosen', dict(uri=self.selected_folder, name=path.name or str(path)))
-            elif kind == 'listFolder':
-                self.emit('folderListing', core.list_folder(self.selected_folder, payload['uri']), request_id)
-            elif kind == 'findInFiles':
-                batch = core.search_candidates(self.selected_folder)
-                self.evaluate('window.__anotepSearch(' + ','.join(json.dumps(v, ensure_ascii=True) for v in (batch, payload, request_id)) + '); undefined;')
-            elif kind == 'copy':
-                Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(payload.get('text', ''), -1)
-                self.emit('copied', request_id=request_id)
-            elif kind == 'paste':
-                self.emit('pasted', {'text': Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).wait_for_text() or ''}, request_id)
-            elif kind == 'licenses':
-                self.emit('licenses', {'text': (self.assets / 'licenses.txt').read_text()}, request_id)
-            elif kind == 'close':
-                self.close()
-            elif kind not in ('theme', 'hideKeyboard'):
-                raise ValueError('Unknown editor request.')
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            self.emit('error', {'message': str(error)}, request_id)
+            return Path(dialog.get_filename()).absolute() if dialog.run() == Gtk.ResponseType.ACCEPT else None
+        finally:
+            dialog.destroy()
 
-    def close(self):
-        if self.closing:
-            return True
-        if not self.ready:
-            self.window.destroy()
-            return True
-        self.closing = True
-
-        def captured(value, error):
+    def save_current(self, save_as=False, force=False, *_):
+        document = self.current()
+        if not document:
+            return False
+        picked = save_as or not document.uri
+        target = self.choose_save_path(document.name) if picked else core.local_path(document.uri)
+        if target is None:
+            return False
+        if not picked and not force and document.fingerprint:
             try:
-                if error:
-                    raise ValueError(str(error))
-                self.remember(value.to_string())
-            except (OSError, ValueError) as failure:
-                self.closing = False
-                self.show_error('Recovery could not be saved. Save your tabs before closing.\n' + str(failure))
-                return
-            self.window.destroy()
-        self.evaluate('JSON.stringify(window.App.captureWorkspace())', captured)
+                if core.fingerprint(core.read_file(target)) != document.fingerprint:
+                    answer = self.confirm('The file changed outside AnoteP. Overwrite it?')
+                    if answer != Gtk.ResponseType.YES:
+                        return False
+            except FileNotFoundError:
+                pass
+        data = core.encode(document.text(), document.encoding, document.eol)
+        with target.open('wb') as output:
+            output.write(data); output.flush(); os.fsync(output.fileno())
+        document.uri = target.as_uri(); document.name = target.name
+        document.fingerprint = core.fingerprint(data); document.mark_clean()
+        self.render_tabs(); self.update_status(); self.schedule_recovery()
         return True
 
-    def show_error(self, message):
-        dialog = Gtk.MessageDialog(transient_for=self.window, modal=True, message_type=Gtk.MessageType.ERROR,
-                                   buttons=Gtk.ButtonsType.CLOSE, text='AnoteP')
+    def save_document(self, document):
+        if document is not self.active:
+            old = self.active; self.active = document; result = self.save_current(); self.active = old; return result
+        return self.save_current()
+
+    def select_all(self):
+        document = self.current()
+        if document:
+            document.buffer.select_range(document.buffer.get_start_iter(), document.buffer.get_end_iter())
+
+    def close_current(self, *_):
+        document = self.current()
+        if document:
+            self.close_document(document)
+
+    def remove_document(self, document, prompt=True):
+        if prompt and document.dirty():
+            response = self.confirm('Save changes to %s before closing?' % document.name, Gtk.ButtonsType.YES_NO)
+            if response == Gtk.ResponseType.YES and not self.save_document(document):
+                return False
+        index = self.documents.index(document)
+        self.notebook.remove_page(index)
+        self.documents.remove(document)
+        if not self.documents:
+            self.new_document()
+        else:
+            self.notebook.set_current_page(min(index, len(self.documents) - 1))
+        self.render_tabs(); self.schedule_recovery()
+        return True
+
+    def close_document(self, document):
+        return self.remove_document(document, True)
+
+    def confirm(self, message, buttons=None):
+        if buttons is None:
+            buttons = Gtk.ButtonsType.YES_NO
+        dialog = Gtk.MessageDialog(transient_for=self.window, modal=True,
+                                   message_type=Gtk.MessageType.QUESTION,
+                                   buttons=buttons, text='AnoteP')
         dialog.format_secondary_text(message)
-        dialog.run()
-        dialog.destroy()
+        result = dialog.run(); dialog.destroy(); return result
 
-    def fatal(self, message):
-        self.error = message
-        self.show_error(message)
-        self.window.destroy()
+    def schedule_recovery(self):
+        if self.loading:
+            return
+        if self.recovery_source:
+            GLib.source_remove(self.recovery_source)
+        self.recovery_source = GLib.timeout_add(500, self.persist)
 
-    def process_terminated(self, *_):
-        self.ready = False
-        self.show_error('The system WebKit process stopped. Reopen AnoteP to restore the last recovery snapshot.')
-        self.window.destroy()
+    def persist(self):
+        self.recovery_source = None
+        state = {'version': 1, 'activeId': self.active.id if self.active else '',
+                 'settings': self.settings, 'documents': []}
+        for document in self.documents:
+            state['documents'].append({'id': document.id, 'name': document.name, 'uri': document.uri,
+                                       'text': document.text(), 'encoding': document.encoding, 'eol': document.eol,
+                                       'dirty': document.dirty(), 'fingerprint': document.fingerprint})
+        try:
+            core.save_workspace(self.workspace, json.dumps(state, ensure_ascii=False))
+        except (OSError, ValueError) as error:
+            self.show_error('Recovery could not be saved: ' + str(error))
+        return False
+
+    def toggle_wrap(self, *_):
+        enabled = not self.settings.get('wrap', False)
+        self.settings['wrap'] = enabled
+        for document in self.documents:
+            document.view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR if enabled else Gtk.WrapMode.NONE)
+        self.schedule_recovery()
+
+    def toggle_dark(self, *_):
+        self.settings['dark'] = not self.settings.get('dark', False)
+        Gtk.Settings.get_default().set_property('gtk-application-prefer-dark-theme', self.settings['dark'])
+        self.schedule_recovery()
+
+    def about(self, *_):
+        dialog = Gtk.AboutDialog(transient_for=self.window, modal=True)
+        dialog.set_program_name('AnoteP'); dialog.set_version(VERSION)
+        dialog.set_comments('Offline native Linux text editor')
+        dialog.set_license('MIT'); dialog.run(); dialog.destroy()
+
+    def show_error(self, message):
+        dialog = Gtk.MessageDialog(transient_for=self.window, modal=True,
+                                   message_type=Gtk.MessageType.ERROR,
+                                   buttons=Gtk.ButtonsType.CLOSE, text='AnoteP')
+        dialog.format_secondary_text(str(message)); dialog.run(); dialog.destroy()
+
+    def close(self, *_):
+        if self.closing:
+            return True
+        self.closing = True
+        for document in list(self.documents):
+            if document.dirty():
+                result = self.confirm('Save changes to %s before closing?' % document.name,
+                                      Gtk.ButtonsType.YES_NO)
+                if result == Gtk.ResponseType.YES and not self.save_document(document):
+                    self.closing = False; return True
+        self.persist()
+        Gtk.main_quit()
+        return True
 
 
 def arguments():
-    parser = argparse.ArgumentParser(description='AnoteP offline text editor (system WebKitGTK edition).')
+    parser = argparse.ArgumentParser(description='AnoteP offline native Linux text editor.')
     parser.add_argument('--version', action='version', version='AnoteP ' + VERSION)
     parser.add_argument('--assets', type=Path, default=HERE / 'assets')
     parser.add_argument('--profile', type=Path, default=Path(os.environ.get('XDG_CONFIG_HOME', str(Path.home() / '.config'))) / 'AnoteP')
@@ -286,16 +464,14 @@ def arguments():
 def main():
     args = arguments()
     load_gui()
-    if not (args.assets / 'index.html').is_file():
-        raise SystemExit('Bundled editor assets were not found: ' + str(args.assets))
     if not Gtk.init_check()[0]:
         raise SystemExit('AnoteP needs a graphical Linux desktop (DISPLAY or Wayland).')
     editor = Editor(args.assets, args.profile, args.files)
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: (editor.close(), False)[1])
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, lambda: (editor.close(), False)[1])
+    editor.window.show_all()
     Gtk.main()
-    editor.filter_directory.cleanup()
-    return 1 if editor.error else 0
+    return 0
 
 
 if __name__ == '__main__':

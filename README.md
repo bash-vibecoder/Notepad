@@ -1,8 +1,9 @@
 # AnoteP
 
 An offline text and source-code editor for **Android, Windows and Linux**.
-All current packages use the same AnoteP editor, language detection, menus,
-coding keys and editing features. The unified release version is **1.4.0**.
+Android and Windows share the same editor UI. Linux uses a smaller native GTK
+editor with local tabs, file operations and recovery. The release version is
+**1.4.0**.
 
 [Download the current release — all platforms](https://github.com/bash-vibecoder/Notepad/releases/latest).
 Windows x86/x64 installers and portable ZIPs, a universal Android APK including
@@ -13,12 +14,12 @@ platforms with no feature changes.
 The single root `VERSION` file drives APK versionName/versionCode, executable
 resources, installer metadata, Debian metadata, command-line/About versions,
 filenames and the GitHub release. `scripts/sync-version.py --check` rejects
-version drift. Publication also checks that the actual editor assets in every
-package are byte-for-byte identical to the release source.
+version drift. Publication checks the shared UI assets in Android and Windows
+packages and audits the native Linux host separately.
 
-## Shared AnoteP features
+## Android and Windows shared editor
 
-These are the Android AnoteP features, now shared by all three platforms:
+These Android AnoteP features are shared with the current Windows edition:
 
 - Automatic language detection from filenames, shebangs and code contents,
   including scratch tabs. It updates while typing; a per-tab manual choice
@@ -48,20 +49,17 @@ See [the feature inventory and platform differences](docs/FEATURES.md).
 There are no accounts, ads, analytics, remote editor assets, online language
 services or runtime downloaders. Remote navigation and requests are blocked.
 The Android manifest declares **no permissions**. Its cloud backup is disabled.
-Native Windows/Linux hosts add request filters and navigation restrictions to
-the shared editor's content-security policy.
+The native Linux host has no browser view and performs only local file I/O.
 
 Package download budgets are enforced: **less than 5 MiB** for each Windows
 installer/portable ZIP and **less than 1 MiB** for the APK and each Linux package.
 No Electron, Chromium, Edge or WebKit engine is bundled.
 
 **System runtimes are separate from those sizes:** Android uses its system
-WebView, Windows requires the Microsoft Edge WebView2 Runtime, and Linux
-requires Python/GTK/WebKitGTK. Missing runtimes can require substantial
-additional downloads and installed space. Install them separately beforehand
-for an offline machine; AnoteP does not fetch or install them itself.
-The Linux portable archive has shared-library requirements and is not a
-self-contained AppImage.
+WebView and Windows requires Microsoft Edge WebView2 Runtime. Linux uses a
+native GTK host, not WebKitGTK. Its Debian control file has no `Depends` field,
+so `dpkg -i` does not download packages. The Linux host still needs GTK and
+PyGObject from the desktop environment to run.
 
 ## Local files, encodings and recovery
 
@@ -77,7 +75,7 @@ with an encoding is available. Mixed endings produce a notice and are normalized
 to the detected predominant style when saved. Unrepresentable characters are
 rejected rather than silently replaced.
 
-The shared limits are 8 MB per document, 30 tabs and 32 MB of recovery data.
+The Android/Windows shared limits are 8 MB per document, 30 tabs and 32 MB of recovery data.
 Folder search is bounded to 500 files / 16 MB / 200 directories / 200 matches,
 skipping binary files and files above 1 MB. Macros record text edits, simple
 cursor movement and editing commands, rather than file-picker interactions.
@@ -105,17 +103,16 @@ Installers remain unsigned. See [Windows build/runtime/migration details](native
 
 ### Linux
 
-Debian 12+/Ubuntu 22.04+ with current updates and WebKitGTK 2.40+:
+Debian 12+/Ubuntu 22.04+:
 
 ```sh
-sudo apt install ./AnoteP-1.4.0-linux.deb
+sudo dpkg -i ./AnoteP-1.4.0-linux.deb
 anotep
 ```
 
 Portable use:
 
 ```sh
-sudo apt install python3 python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1
 tar -xf AnoteP-1.4.0-linux-portable.tar.xz
 ./AnoteP-1.4.0/anotep
 ```
@@ -154,7 +151,7 @@ Linux: Python 3 and `dpkg-deb` (no npm needed for packaging):
 ```sh
 python3 native/linux/build.py
 python3 -m unittest discover -s native/linux -p 'test_*.py' -v
-xvfb-run -a dbus-run-session -- python3 native/linux/smoke-test.py
+xvfb-run -a python3 native/linux/smoke-test.py
 ```
 
 Android: JDK 17+, Python 3, Node.js, `aapt`, `zipalign`, `apksigner` and `keytool`.

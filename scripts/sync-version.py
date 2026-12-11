@@ -16,7 +16,6 @@ def synchronize(check=False):
     major, minor, patch = map(int, version.split('.'))
     code = major * 10000 + minor * 100 + patch
     outputs = {
-        ROOT / 'native/linux/bridge.js': (ROOT / 'desktop/bridge.js').read_text(),
         ROOT / 'app/src/main/assets/version.js':
             '// Generated from VERSION; edit VERSION, then run scripts/sync-version.py.\n'
             'Object.defineProperty(window, "ANOTEP_VERSION", {value: ' + json.dumps(version) + '});\n',

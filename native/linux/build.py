@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Build architecture-independent Debian and portable packages without Electron."""
+"""Build small architecture-independent native GTK Debian and portable packages."""
 import hashlib
 import os
 from pathlib import Path
@@ -25,9 +25,10 @@ def write(path, text, executable=False):
 
 def payload(target):
     target.mkdir(parents=True, exist_ok=True)
-    for name in ('main.py', 'core.py', 'bridge.js', 'version.py'):
+    for name in ('main.py', 'core.py', 'version.py'):
         shutil.copyfile(HERE / name, target / name)
-    shutil.copytree(ROOT / 'app/src/main/assets', target / 'assets')
+    (target / 'assets').mkdir(exist_ok=True)
+    shutil.copyfile(ROOT / 'app/src/main/assets/icon.svg', target / 'assets/icon.svg')
     shutil.copyfile(ROOT / 'LICENSE', target / 'LICENSE')
     shutil.copyfile(HERE / 'README.md', target / 'README.md')
     for path in target.rglob('*'):
@@ -76,8 +77,7 @@ StartupWMClass=AnoteP
         icon = debroot / 'usr/share/icons/hicolor/scalable/apps/anotep.svg'
         icon.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / 'app/src/main/assets/icon.svg', icon)
-        write(debroot / 'usr/share/doc/anotep/copyright', (ROOT / 'LICENSE').read_text() +
-              '\nCodeMirror: MIT; see /usr/share/anotep/assets/vendor/LICENSE-CodeMirror.txt\n')
+        write(debroot / 'usr/share/doc/anotep/copyright', (ROOT / 'LICENSE').read_text() + '\n')
         size = sum(p.stat().st_size for p in debroot.rglob('*') if p.is_file())
         write(debroot / 'DEBIAN/control', f'''Package: anotep
 Version: {VERSION}
@@ -86,12 +86,11 @@ Priority: optional
 Architecture: all
 Maintainer: AnoteP contributors <bash-vibecoder@users.noreply.github.com>
 Installed-Size: {(size + 1023) // 1024}
-Depends: python3 (>= 3.10), python3-gi, gir1.2-gtk-3.0, gir1.2-webkit2-4.1 (>= 2.40)
 Homepage: https://github.com/bash-vibecoder/Notepad
 Description: Small offline text and source-code editor
- Local editor with bundled CodeMirror language modes, file dialogs,
- encoding controls, clipboard and unsaved-work recovery. Uses the system
- WebKitGTK runtime; no bundled Electron, Chromium or Node.js.
+ Local native GTK editor with file dialogs, encoding controls, clipboard
+ and unsaved-work recovery. It does not embed a browser or make network
+ requests.
 ''')
         for path in debroot.rglob('*'):
             os.utime(path, (EPOCH, EPOCH))
